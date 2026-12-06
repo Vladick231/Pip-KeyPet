@@ -1,4 +1,4 @@
-/* The iPhone link over BLE (NimBLE), with nothing to install on the phone.
+/* The phone link over BLE (NimBLE). An iPhone needs nothing installed; an Android phone uses the Pip Link app.
    Pip advertises asking for Apple's notification and media services; the phone pairs once (numeric comparison: the
    same 6 digits on both screens) and bonds. Then, as a GATT client of the phone:
      ANCS  notifications and incoming calls -> phone_note / phone_call; dismiss, answer, decline go back
@@ -11,6 +11,10 @@
    connection; the phone reads a mouse alone, or iOS would hide its on-screen keyboard. Connections: the phone, the debug
    page and a computer; a second one that asks for encryption is the computer, a first one that turns out to have
    neither notifications nor music is a computer too, and a computer once seen is known by its address.
+   Pip Link (the service after the computer's): what Android has no ANCS/AMS/CTS for. The companion app (Android, or a
+   program on a computer) is a GATT client that WRITES notifications, calls, the track, the volume and the time to
+   Pip, and Pip NOTIFIES it the commands back (dismiss, answer, decline, play/pause, next, previous, volume).
+   The same connection may also be the HID computer: both can be true at once.
    Everything the UI sees goes through phone.h, like the simulator's fake phone. */
 #include "board.h"
 #include "esp_log.h"
@@ -79,7 +83,11 @@ static void advertise(void);
 static void step(void);
 static void key(uint8_t bits);
 static void host_take(uint16_t conn);
+static int kind_of(uint16_t c);
+static void link_cmd(uint8_t c, uint32_t uid);
+static void shutter(void);
 static uint16_t pair_conn = BLE_HS_CONN_HANDLE_NONE; /* the connection the numeric comparison is for */
+static uint16_t link_conn = BLE_HS_CONN_HANDLE_NONE; /* the companion app (Pip Link): it has written to us */
 
 static void ui(void (*fn)(void *), void *arg) /* run UI code under the LVGL lock */
 {
@@ -90,6 +98,11 @@ static void ui(void (*fn)(void *), void *arg) /* run UI code under the LVGL lock
 static void ui_link_off(void *a) { (void)a; phone_link(PHONE_OFF, 0); }
 static void ui_link_on(void *a) { (void)a; phone_link(PHONE_ON, 0); }
 static void ui_link_pair(void *a) { phone_link(PHONE_PAIRING, *(uint32_t *)a); }
+static bool phone_ready(void) { return b.connected && b.ready; } /* an iPhone with its services found */
+static void link_off(void) /* the phone link is down, unless the companion app is still there */
+{
+    if (link_conn == BLE_HS_CONN_HANDLE_NONE) ui(ui_link_off, NULL);
+}
 
 /* ---------- ANCS: notifications ---------- */
 #define Q_MAX 24
@@ -234,16 +247,18 @@ static void ams_update(const uint8_t *d, int len) /* entity, attribute, flags, v
 static void command(int cmd, uint32_t uid)
 {
     static const uint8_t remote[] = {[PHONE_PLAY_PAUSE] = 2, [PHONE_NEXT] = 3, [PHONE_PREV] = 4, [PHONE_VOL_UP] = 5, [PHONE_VOL_DOWN] = 6};
+    static const char link_media[] = {[PHONE_PLAY_PAUSE] = 'P', [PHONE_NEXT] = 'n', [PHONE_PREV] = 'p', [PHONE_VOL_UP] = '+', [PHONE_VOL_DOWN] = '-'};
     switch (cmd) {
-    case PHONE_NOTE_DISMISS: ancs_action(uid, 1); break;
-    case PHONE_CALL_ANSWER: ancs_action(uid, 0); break;
-    case PHONE_CALL_DECLINE: ancs_action(uid, 1); break;
+    case PHONE_NOTE_DISMISS: if (b.cp) ancs_action(uid, 1); else link_cmd('D', uid); break; /* an iPhone, else the app */
+    case PHONE_CALL_ANSWER: if (b.cp) ancs_action(uid, 0); else link_cmd('A', uid); break;
+    case PHONE_CALL_DECLINE: if (b.cp) ancs_action(uid, 1); else link_cmd('X', uid); break;
     case PHONE_PLAY_PAUSE:
     case PHONE_NEXT:
     case PHONE_PREV:
     case PHONE_VOL_UP:
     case PHONE_VOL_DOWN:
         if (b.rc) ble_gattc_write_flat(b.conn, b.rc, &remote[cmd], 1, NULL, NULL);
+        else link_cmd((uint8_t)link_media[cmd], 0);
         break;
     case PHONE_PAIR_OK:
     case PHONE_PAIR_CANCEL:
@@ -253,7 +268,7 @@ static void command(int cmd, uint32_t uid)
             b.numcmp = false;
         }
         break;
-    case PHONE_SHUTTER: key(0x01); break; /* volume up */
+    case PHONE_SHUTTER: shutter(); break; /* volume up */
     }
 }
 
@@ -404,10 +419,12 @@ static void step(void)
                 ble_npl_callout_reset(&again, ble_npl_time_ms_to_ticks32(2000));
                 return;
             }
-            if (!b.ns && !b.eu && !b.is_phone) { /* no notifications and no music: a computer, for the remote; the phone's place is free */
+            /* no notifications and no music: a computer, or an Android phone (it has no ANCS); for the remote. An Apple
+               phone that said so is given its time, but after the retries it too is let go: nothing is lost by that. */
+            if (!b.ns && !b.eu && (!b.is_phone || b.retries > 3)) {
                 uint16_t c = b.conn;
                 b = (typeof(b)){.own_addr = b.own_addr, .conn = BLE_HS_CONN_HANDLE_NONE};
-                ui(ui_link_off, NULL);
+                link_off();
                 host_take(c);
                 return;
             }
@@ -503,12 +520,129 @@ static int hid_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
 static int dbg_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg);
 static ble_uuid128_t DBG, DBG_RX, DBG_TX;
 static uint16_t dbg_tx;
+static ble_uuid128_t LNK, LNK_RX, LNK_TX; /* Pip Link */
+static uint16_t lnk_tx;
 
 #define HOST_INPUT(id, handle) /* an input report of the computer's service, with its reference (id, input) */             \
     {.uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = hid_access, .arg = HOST_REPORT(id), .val_handle = &handle,            \
      .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ_ENC,                                        \
      .descriptors = (struct ble_gatt_dsc_def[]){{.uuid = BLE_UUID16_DECLARE(0x2908), .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC, \
                                                  .access_cb = hid_access, .arg = HOST_REPORT(id)}, {0}}}
+
+/* ---------- Pip Link: the companion app (Android, or a program on a computer) ----------
+   Packets are written to the Link RX characteristic: a type byte, then, little-endian, zero-ended UTF-8 strings:
+     N uid(4) quiet(1) hour(1) minute(1) app\0 title\0 text\0   a notification
+     G uid(4)                                                   it is gone
+     C uid(4) name\0                                            an incoming call      E uid(4)  the call ended
+     T playing(1) duration_s(2) position_s(2) title\0 artist\0  now playing
+     V percent(1)                                               the phone's volume
+     S epoch_utc(4) zone_min(2, signed)                         the time
+   Pip notifies back on Link TX: a type byte and uid(4): D dismiss, A answer, X decline, P play/pause, n next,
+   p previous, + volume up, - volume down. Writes need an authenticated (numeric comparison) bond. */
+typedef struct { uint32_t uid; bool quiet; int h, m; char app[48], title[66], text[482]; } lnote_t;
+
+static void ui_lnk_note(void *a)
+{
+    lnote_t *n = a;
+    phone_note(n->uid, n->app, n->title[0] ? n->title : n->app, n->text, n->h, n->m, n->quiet);
+}
+static void ui_lnk_call(void *a)
+{
+    lnote_t *n = a;
+    b.call_uid = n->uid;
+    phone_call(n->uid, n->title[0] ? n->title : "Звонок", "входящий");
+}
+
+static void take(const uint8_t **p, const uint8_t *end, char *dst, size_t cap) /* the next zero-ended string */
+{
+    const uint8_t *s = *p;
+    while (*p < end && **p) (*p)++;
+    size_t n = (size_t)(*p - s);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, s, n);
+    dst[n] = 0;
+    trim_utf8(dst);
+    if (*p < end) (*p)++;
+}
+
+static int lnk_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;
+    uint8_t d[600];
+    uint16_t n = 0;
+    if (ble_hs_mbuf_to_flat(ctxt->om, d, sizeof d, &n) || n < 1) return 0;
+    if (link_conn != conn) {
+        link_conn = conn;
+        ESP_LOGI(TAG, "companion app connected");
+        if (!phone_ready()) ui(ui_link_on, NULL);
+    }
+    const uint8_t *p = d + 1, *end = d + n;
+    static lnote_t ln;
+    switch (d[0]) {
+    case 'N': /* uid, quiet, hour, minute, app, title, text */
+        if (n < 8 || phone_privacy() == PHONE_PRIV_OFF) break;
+        memset(&ln, 0, sizeof ln);
+        memcpy(&ln.uid, p, 4);
+        ln.quiet = p[4], ln.h = p[5], ln.m = p[6];
+        p += 7;
+        take(&p, end, ln.app, sizeof ln.app);
+        take(&p, end, ln.title, sizeof ln.title);
+        take(&p, end, ln.text, sizeof ln.text);
+        ui(ui_lnk_note, &ln);
+        break;
+    case 'G':
+    case 'E': {
+        uint32_t uid;
+        if (n < 5) break;
+        memcpy(&uid, p, 4);
+        ui(ui_gone, &uid);
+        break;
+    }
+    case 'C': /* a call: it rings even with notifications off, as on an iPhone */
+        if (n < 5) break;
+        memset(&ln, 0, sizeof ln);
+        memcpy(&ln.uid, p, 4);
+        p += 4;
+        take(&p, end, ln.title, sizeof ln.title);
+        ui(ui_lnk_call, &ln);
+        break;
+    case 'T': /* playing, duration, position, title, artist */
+        if (n < 6) break;
+        np.playing = p[0], np.dur = (float)(p[1] | p[2] << 8), np.pos = (float)(p[3] | p[4] << 8);
+        p += 5;
+        take(&p, end, np.title, sizeof np.title);
+        take(&p, end, np.artist, sizeof np.artist);
+        ui(ui_track, NULL);
+        break;
+    case 'V':
+        if (n < 2) break;
+        np.vol = (p[0] > 100 ? 100 : p[0]) / 100.0f;
+        ui(ui_volume, NULL);
+        break;
+    case 'S': { /* epoch UTC, zone in minutes */
+        if (n < 7) break;
+        uint32_t t;
+        int16_t zone;
+        memcpy(&t, p, 4);
+        memcpy(&zone, p + 4, 2);
+        struct timeval tv = {.tv_sec = t};
+        settimeofday(&tv, NULL);
+        tz_min = zone;
+        ESP_LOGI(TAG, "time from the companion app: UTC%+d min", zone);
+        break;
+    }
+    }
+    return 0;
+}
+
+static void link_cmd(uint8_t c, uint32_t uid) /* to the companion app */
+{
+    if (link_conn == BLE_HS_CONN_HANDLE_NONE || !lnk_tx) return;
+    uint8_t m[5] = {c};
+    memcpy(&m[1], &uid, 4);
+    ble_gatts_notify_custom(link_conn, lnk_tx, ble_hs_mbuf_from_flat(m, sizeof m));
+}
+
 static const struct ble_gatt_svc_def services[] = {
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x1812),
      .characteristics = (struct ble_gatt_chr_def[]){
@@ -533,7 +667,7 @@ static const struct ble_gatt_svc_def services[] = {
      .characteristics = (struct ble_gatt_chr_def[]){
          {.uuid = BLE_UUID16_DECLARE(0x2A50), .access_cb = hid_access, .flags = BLE_GATT_CHR_F_READ},
          {.uuid = BLE_UUID16_DECLARE(0x2A29), .access_cb = hid_access, .flags = BLE_GATT_CHR_F_READ}, {0}}},
-    /* last: the computer's (added after the rest so the handles the iPhone has cached do not move) */
+    /* the computer's (added after the rest so the handles the iPhone has cached do not move) */
     {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = BLE_UUID16_DECLARE(0x1812),
      .characteristics = (struct ble_gatt_chr_def[]){
          {.uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC},
@@ -544,6 +678,12 @@ static const struct ble_gatt_svc_def services[] = {
          {.uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_WRITE_NO_RSP},
          {.uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_access, .arg = HOST_REPORT(1), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP},
          {0}}},
+    /* last: Pip Link, for the companion app (nothing before it moves) */
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY, .uuid = &LNK.u,
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {.uuid = &LNK_RX.u, .access_cb = lnk_access,
+          .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_AUTHEN},
+         {.uuid = &LNK_TX.u, .access_cb = lnk_access, .val_handle = &lnk_tx, .flags = BLE_GATT_CHR_F_NOTIFY}, {0}}},
     {0},
 };
 
@@ -616,8 +756,9 @@ static void press_media(uint16_t usage) /* a media key, down and up */
 static int clamp127(int v) { return v > 127 ? 127 : v < -127 ? -127 : v; }
 
 /* HOST_SCROLL > 0 is the page going down. A notch "up" (+1) does that under macOS's natural scrolling, its default;
-   with natural scrolling off (and on Windows) make this -1. */
-#define WHEEL_SIGN 1
+   Windows and Android scroll the other way (a notch "down" is the page going down). A Mac says it is a "media player"
+   in its Appearance (category above 1); anything else is taken for Windows or Android. */
+static int wheel_sign(void) { return kind_of(host_conn) > 1 ? 1 : -1; }
 
 static int held; /* the mouse buttons held for a drag */
 
@@ -630,9 +771,11 @@ static void host_cmd(int what, int dx, int dy) /* from the UI: the remote and th
     case HOST_CLICK: mouse(1, 0, 0, 0), mouse(0, 0, 0, 0); break;
     case HOST_DOWN: held = 1, mouse(held, 0, 0, 0); break; /* a drag: every move below carries the button */
     case HOST_UP: held = 0, mouse(held, 0, 0, 0); break;
-    case HOST_SCROLL:
-        for (int w = dy * WHEEL_SIGN; w; w -= clamp127(w)) mouse(held, 0, 0, clamp127(w));
+    case HOST_SCROLL: {
+        int sign = wheel_sign();
+        for (int w = dy * sign; w; w -= clamp127(w)) mouse(held, 0, 0, clamp127(w));
         break;
+    }
     case HOST_MOVE:
         while (dx || dy) { /* a report moves at most 127 px each way */
             int sx = clamp127(dx), sy = clamp127(dy);
@@ -646,6 +789,12 @@ static void host_cmd(int what, int dx, int dy) /* from the UI: the remote and th
     case HOST_VOL_UP: press_media(0xE9); break;
     case HOST_VOL_DOWN: press_media(0xEA); break;
     }
+}
+
+static void shutter(void) /* the camera's shutter is "volume up": from the iPhone's keyboard, or from the computer's media keys */
+{
+    if (b.connected && report_handle) key(0x01);
+    else if (host_conn != BLE_HS_CONN_HANDLE_NONE && media_handle) press_media(0xE9); /* Android, Windows */
 }
 
 /* ---------- the debug link: tools/pipdebug.html in Chrome (Web Bluetooth), next to the iPhone ----------
@@ -683,7 +832,7 @@ static void decide(uint16_t c, int cat)
 {
     bool slot = c == b.conn || !b.connected;
     if (cat > 1 || (cat != 1 && !slot)) { /* anything that is not a phone: a Mac calls itself a "media player" (0x0280) */
-        if (c == b.conn) b = (typeof(b)){.own_addr = b.own_addr, .conn = BLE_HS_CONN_HANDLE_NONE}, ui(ui_link_off, NULL);
+        if (c == b.conn) b = (typeof(b)){.own_addr = b.own_addr, .conn = BLE_HS_CONN_HANDLE_NONE}, link_off();
         host_take(c);
         return;
     }
@@ -801,6 +950,10 @@ static int gap_event(struct ble_gap_event *e, void *arg)
         advertise();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        if (e->disconnect.conn.conn_handle == link_conn) { /* the companion app left (the link may also be the computer's, below) */
+            link_conn = BLE_HS_CONN_HANDLE_NONE;
+            if (!phone_ready()) ui(ui_link_off, NULL);
+        }
         if (e->disconnect.conn.conn_handle == dbg_conn) {
             dbg_conn = BLE_HS_CONN_HANDLE_NONE;
             ESP_LOGI(TAG, "debug page left");
@@ -818,7 +971,7 @@ static int gap_event(struct ble_gap_event *e, void *arg)
         }
         ESP_LOGI(TAG, "disconnected (%d)", e->disconnect.reason);
         b.connected = false, b.conn = BLE_HS_CONN_HANDLE_NONE;
-        ui(ui_link_off, NULL);
+        link_off();
         advertise();
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION: {
@@ -843,7 +996,7 @@ static int gap_event(struct ble_gap_event *e, void *arg)
         if (c == host_conn) break; /* the computer again */
         if (e->enc_change.status) {
             ESP_LOGI(TAG, "encryption failed");
-            if (c == b.conn) ui(ui_link_off, NULL);
+            if (c == b.conn) link_off();
             if (c == pending2) pending2 = BLE_HS_CONN_HANDLE_NONE, ui(ui_host_off, NULL);
             break;
         }
@@ -907,7 +1060,7 @@ static void bt_act(int what)
         return;
     }
     /* forget everyone: every link down, every bond, and who was a phone or a computer */
-    const uint16_t cs[] = {b.conn, host_conn, dbg_conn, pending, pending2};
+    const uint16_t cs[] = {b.conn, host_conn, dbg_conn, pending, pending2, link_conn};
     for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++)
         if (cs[i] != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(cs[i], BLE_ERR_REM_USER_CONN_TERM);
     ble_store_clear();
@@ -925,7 +1078,7 @@ void ble_quiet(bool q)
     quiet = q;
     if (!q) { advertise(); ESP_LOGI(TAG, "awake: advertising again"); return; }
     ble_gap_adv_stop();
-    const uint16_t cs[] = {b.conn, host_conn, dbg_conn, pending, pending2}; /* the iPhone reconnects by itself when we are back */
+    const uint16_t cs[] = {b.conn, host_conn, dbg_conn, pending, pending2, link_conn}; /* the phone reconnects by itself when we are back */
     for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++)
         if (cs[i] != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(cs[i], BLE_ERR_REM_USER_CONN_TERM);
     ESP_LOGI(TAG, "asleep: Bluetooth off the air");
@@ -950,7 +1103,7 @@ static void advertise(void)
 
 /* Bump when the services table changes: phones and computers bonded to the old one are told once (Service Changed, on
    their next connection) to look at our services again instead of trusting the handles they cached. */
-#define GATT_LAYOUT 2 /* 2: the computer's service gained the keyboard and media reports */
+#define GATT_LAYOUT 3 /* 3: Pip Link (2: the computer's service gained the keyboard and media reports) */
 
 static void gatt_layout_check(void)
 {
@@ -992,6 +1145,9 @@ void ble_start(void)
     uuid(&DBG, "50495044-4247-4B45-5950-455400000001");
     uuid(&DBG_RX, "50495044-4247-4B45-5950-455400000002");
     uuid(&DBG_TX, "50495044-4247-4B45-5950-455400000003");
+    uuid(&LNK, "5049504C-494E-4B45-5950-455400000001");
+    uuid(&LNK_RX, "5049504C-494E-4B45-5950-455400000002");
+    uuid(&LNK_TX, "5049504C-494E-4B45-5950-455400000003");
     if (nimble_port_init() != ESP_OK) { ESP_LOGE(TAG, "NimBLE did not start"); return; }
     ble_npl_callout_init(&again, nimble_port_get_dflt_eventq(), look_again, NULL);
     ble_npl_callout_init(&claim, nimble_port_get_dflt_eventq(), claim_phone, NULL);
