@@ -11,13 +11,11 @@ jobs:
 
       - name: Build with ESP-IDF 5.5
         uses: espressif/esp-idf-ci-action@v1
-        env:
-          IDF_COMPONENT_CHECK_NEW_VERSION: "0"
         with:
           esp_idf_version: v5.5
           target: esp32s3
           path: firmware
-          command: idf.py build && idf.py merge-bin
+          command: export IDF_COMPONENT_CHECK_NEW_VERSION=0 && idf.py build && idf.py merge-bin
 
       - uses: actions/upload-artifact@v4
         with:
