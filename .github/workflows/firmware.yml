@@ -1,0 +1,24 @@
+name: Build firmware
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build with ESP-IDF 5.5
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5
+          target: esp32s3
+          path: firmware
+          command: idf.py build && idf.py merge-bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pip-firmware
+          path: firmware/build/merged-binary.bin
+          
